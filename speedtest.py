@@ -1,6 +1,7 @@
 import argparse
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
+import math
 import sys
 from time import perf_counter
 from urllib.parse import urlsplit
@@ -8,7 +9,7 @@ from urllib.parse import urlsplit
 
 REQUEST_COUNT = 10
 CHUNK_SIZE = 64 * 1024
-TIMEOUT_SECONDS = 30
+TIMEOUT_SECONDS = 30.0
 BYTES_PER_MIB = 1024 ** 2
 
 
@@ -25,14 +26,34 @@ def http_url(value):
     return url
 
 
-def download_once(url):
+def positive_int(value):
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Укажите целое число больше 0.") from error
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("Укажите целое число больше 0.")
+    return parsed
+
+
+def positive_float(value):
+    try:
+        parsed = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Укажите положительное число секунд.") from error
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError("Укажите положительное число секунд.")
+    return parsed
+
+
+def download_once(url, timeout=TIMEOUT_SECONDS):
     connection_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
     target = url.path or "/"
     if url.query:
         target += "?" + url.query
 
     downloaded = 0
-    with closing(connection_type(url.hostname, url.port, timeout=TIMEOUT_SECONDS)) as connection:
+    with closing(connection_type(url.hostname, url.port, timeout=timeout)) as connection:
         # Засекаем время до GET, чтобы учесть установку соединения.
         start = perf_counter()
         connection.request("GET", target, headers={"User-Agent": "SpeedTestCLI/1.0"})
@@ -56,28 +77,42 @@ def download_once(url):
     return downloaded, elapsed
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Измеряет скорость загрузки по результатам 10 GET-запросов.")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Измеряет скорость загрузки по серии последовательных GET-запросов.")
     parser.add_argument("url", type=http_url, help="Прямой адрес HTTP или HTTPS")
-    args = parser.parse_args()
+    parser.add_argument(
+        "-n",
+        "--count",
+        type=positive_int,
+        default=REQUEST_COUNT,
+        help=f"Количество последовательных запросов (по умолчанию: {REQUEST_COUNT})",
+    )
+    parser.add_argument(
+        "-t",
+        "--timeout",
+        type=positive_float,
+        default=TIMEOUT_SECONDS,
+        help=f"Таймаут сокета в секундах (по умолчанию: {int(TIMEOUT_SECONDS)})",
+    )
+    args = parser.parse_args(argv)
 
     successful = 0
     total_bytes = 0
     total_seconds = 0.0
 
-    for attempt in range(1, REQUEST_COUNT + 1):
+    for attempt in range(1, args.count + 1):
         try:
-            downloaded, elapsed = download_once(args.url)
+            downloaded, elapsed = download_once(args.url, timeout=args.timeout)
         except (OSError, HTTPException, UnicodeError) as error:
-            print(f"[{attempt}/{REQUEST_COUNT}] Ошибка: {error}", file=sys.stderr, flush=True)
+            print(f"[{attempt}/{args.count}] Ошибка: {error}", file=sys.stderr, flush=True)
             continue
 
         successful += 1
         total_bytes += downloaded
         total_seconds += elapsed
-        print(f"[{attempt}/{REQUEST_COUNT}] {downloaded} байт за {elapsed:.3f} с", flush=True)
+        print(f"[{attempt}/{args.count}] {downloaded} байт за {elapsed:.3f} с", flush=True)
 
-    print(f"\nУспешных запросов: {successful}/{REQUEST_COUNT}")
+    print(f"\nУспешных запросов: {successful}/{args.count}")
     if successful == 0:
         print("Нет завершённых загрузок для расчёта скорости.", file=sys.stderr)
         return 1
@@ -86,9 +121,10 @@ def main():
     print(f"Среднее время запроса: {total_seconds / successful:.3f} с")
     print(f"Общий объём скачанных данных: {total_bytes} байт")
     # Для всей серии делим общий объём на общее время успешных запросов.
-    speed = total_bytes / BYTES_PER_MIB / total_seconds
+    speed = total_bytes / BYTES_PER_MIB / total_seconds if total_seconds > 0 else 0.0
     print(f"Скорость скачивания: {speed:.2f} МиБ/с")
-    return 0 if successful == REQUEST_COUNT else 1
+    return 0 if successful == args.count else 1
 
 
-raise SystemExit(main())
+if __name__ == "__main__":
+    raise SystemExit(main())
